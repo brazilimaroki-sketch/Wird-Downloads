@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mirror publicly linked Ministry Gregorian JSON tables without executing JavaScript."""
-import argparse, calendar, datetime as dt, hashlib, html.parser, json, re, time, ssl, urllib.request
+import argparse, calendar, datetime as dt, hashlib, html.parser, json, re, sys, time, ssl, urllib.request
 from pathlib import Path
 from urllib.parse import urljoin,urlparse
 HOME="https://www.habous.gov.ma/"
@@ -49,7 +49,7 @@ def convert(raw,url,month,catalog,now):
     matched=WRAPPER.fullmatch(raw.lstrip("\ufeff"))
     if not matched:raise ValueError("invalid wrapper")
     data=json.loads(matched.group(1))
-    year,mon=map(int,month.split("-"));count=calendar.monthrange(year,mon)[1]
+    year,mon=map(int,month.split("-"));maximum=calendar.monthrange(year,mon)[1]
     if (data["annee"],data["mois"],data["fuseau"],data["cols"])!=(year,mon,"GMT",COLS):raise ValueError("wrong month, zone or columns")
     expected={r["id"]:r["name"] for r in catalog}
     if len(expected)!=191 or 303 not in expected or 94 not in expected:raise ValueError("invalid city catalog")
@@ -59,11 +59,17 @@ def convert(raw,url,month,catalog,now):
         if cid in source:raise ValueError("duplicate city")
         source[cid]=city
     if set(source)!=(set(expected)-{303}):raise ValueError("incomplete or changed 190-city source")
+    # Ministry's own portal indexes each row by Gregorian day - 1 and supports
+    # partial publications. Require a common nonempty prefix across every city.
+    lengths={len(city["h"]) for city in source.values()}
+    if len(lengths)!=1 or not 1<=next(iter(lengths))<=maximum:
+        raise ValueError(f"{month}: inconsistent day coverage, expected 1..{maximum}, got {sorted(lengths)}")
+    count=next(iter(lengths))
     out={}
     for cid,name in expected.items():
         city=source[94 if cid==303 else cid]
         if norm(city["n"])!=norm(name):raise ValueError(f"city name mismatch: {cid}")
-        if len(city["h"])!=count:raise ValueError(f"partial month: {cid}")
+        if len(city["h"])!=count:raise ValueError(f"{month}: city {cid} inconsistent day coverage")
         rows=[]
         for i,values in enumerate(city["h"],1):
             if len(values)!=6 or not all(isinstance(v,str) and CLOCK.fullmatch(v) for v in values) or any(a>=b for a,b in zip(values,values[1:])):raise ValueError(f"invalid clocks: {cid}, day {i}")
@@ -75,6 +81,14 @@ def produce(out,month,tables):
     target=out/"api"/"v2"/month
     target.mkdir(parents=True,exist_ok=True)
     digest=hashlib.sha256()
+    for cid,table in tables.items():
+        path=target/f"{cid}.json"
+        if path.exists():
+            try:old=json.loads(path.read_text())
+            except (OSError,ValueError):continue
+            if (old.get("cityId")==cid and old.get("firstDate")==table["firstDate"]
+                and isinstance(old.get("days"),list) and len(old["days"])>len(table["days"])):
+                raise ValueError(f"{month}: coverage regressed for city {cid}; preserving previous published table")
     for cid,table in sorted(tables.items()):
         path=target/f"{cid}.json"
         # Skip an unchanged official month so daily schedules do not commit timestamp-only changes.
@@ -86,6 +100,18 @@ def produce(out,month,tables):
         encoded=json.dumps(table,ensure_ascii=False,separators=(",",":")).encode()
         tmp=path.with_suffix(".tmp");tmp.write_bytes(encoded);tmp.replace(path);digest.update(encoded)
     print(f"{month}: {len(tables)} city IDs, sha256 {digest.hexdigest()}")
+def sync_linked(out,current,selected,catalog):
+    # Validate and write the mandatory current publication independently.
+    # Invalid optional months are logged but never suppress the current one.
+    tables=convert(get(selected[current]),selected[current],current,catalog,int(time.time()*1000))
+    produce(out,current,tables)
+    for month,url in sorted(selected.items()):
+        if month==current:continue
+        try:
+            tables=convert(get(url),url,month,catalog,int(time.time()*1000))
+            produce(out,month,tables)
+        except Exception as e:
+            print(f"{month}: optional publication skipped: {e}",file=sys.stderr)
 def main():
     p=argparse.ArgumentParser();p.add_argument("--catalog",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--year",type=int,default=dt.datetime.now(dt.timezone.utc).year);p.add_argument("--fixture",type=Path);p.add_argument("--month");args=p.parse_args()
     catalog=json.loads(args.catalog.read_text())
@@ -97,7 +123,5 @@ def main():
     next_month=(today.replace(day=28)+dt.timedelta(days=4)).replace(day=1).strftime("%Y-%m")
     selected={m:u for m,u in links.files.items() if m.startswith(f"{args.year:04}-") or m==next_month}
     if current not in selected:raise ValueError("current Gregorian month not published; preserve existing mirror")
-    # Never generate missing or estimated dates. Validate every published table before changing anything.
-    staged={m:convert(get(u),u,m,catalog,int(time.time()*1000)) for m,u in sorted(selected.items())}
-    for m,tables in staged.items():produce(args.out,m,tables)
+    sync_linked(args.out,current,selected,catalog)
 if __name__=="__main__":main()
